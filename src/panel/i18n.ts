@@ -9,6 +9,8 @@ const messages: Messages = {
   '管理': 'Manage',
   '余额总览': 'Balance overview',
   '余额按服务分别显示。点击刷新，获取最新数据。': 'Balances are shown per service. Refresh to get the latest data.',
+  '「用量」卡仅在宿主发现并授权 Command Code 或 StepFun 凭据时调用；仅有独立查询密钥请使用本面板或工作状态。单卡最多显示 32 个窗口。': 'The Usage card is queried only when the host finds an authorized Command Code or StepFun credential. With standalone query keys only, use this panel or Work Status. The card shows at most 32 windows.',
+  '复用密钥仅限供应商已配置的同源地址；请核对供应商地址或改用独立 API Key': 'Reused keys are restricted to the configured provider origin. Check its URL or use a separate API key.',
   '中转站管理': 'Relay management',
   '管理用于查询余额的连接': 'Manage the connections used for balance queries',
   '添加中转站': 'Add relay',

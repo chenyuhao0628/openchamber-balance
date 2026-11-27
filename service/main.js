@@ -3,7 +3,8 @@ import http from "node:http";
 import fs2 from "node:fs";
 import os from "node:os";
 import path2 from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 // src/shared/relay-url.ts
 var normalizeRelayUrl = (input) => {
@@ -49,25 +50,38 @@ var createBalanceCache = (load) => {
   let cached = null;
   let previous = [];
   let revision = 0;
-  let pending = null;
-  const get = async (force = false) => {
+  const pending = /* @__PURE__ */ new Map();
+  let tail = Promise.resolve();
+  const get = async (force = false, providerId) => {
     const started = revision;
     if (!force && cached) return cached;
-    if (!pending || pending.revision !== started) {
-      const promise = load(previous).then((result) => {
+    if (!cached) providerId = void 0;
+    const scope = providerId ?? "*";
+    let entry = pending.get(scope);
+    if (!entry || entry.revision !== started) {
+      const promise = tail.catch(() => void 0).then(async () => {
+        if (revision !== started) return { fetchedAt: Date.now(), providers: [] };
+        const result = await load(previous, providerId);
         if (revision === started) {
-          cached = result;
-          previous = result.providers;
+          const providers = providerId ? previous.flatMap((provider) => provider.id === providerId ? result.providers.filter((item) => item.id === providerId) : [provider]) : result.providers;
+          if (providerId && !previous.some((provider) => provider.id === providerId)) {
+            providers.push(...result.providers.filter((provider) => provider.id === providerId));
+          }
+          cached = { ...result, providers };
+          previous = providers;
+          return cached;
         }
         return result;
       });
-      pending = { revision: started, promise };
+      entry = { revision: started, promise };
+      pending.set(scope, entry);
+      tail = promise;
       void promise.finally(() => {
-        if (pending?.promise === promise) pending = null;
+        if (pending.get(scope)?.promise === promise) pending.delete(scope);
       }).catch(() => void 0);
     }
     try {
-      const result = await pending.promise;
+      const result = await entry.promise;
       return revision === started ? result : get();
     } catch (error) {
       if (revision !== started) return get();
@@ -77,7 +91,8 @@ var createBalanceCache = (load) => {
   const invalidate = (providerId) => {
     revision += 1;
     cached = null;
-    previous = previous.filter((provider) => provider.id !== providerId);
+    previous = providerId ? previous.filter((provider) => provider.id !== providerId) : [];
+    tail = Promise.resolve();
   };
   return { get, invalidate };
 };
@@ -399,7 +414,7 @@ var readOpencodeProviderConfigs = (configDir) => {
         const previous = merged.get(id);
         const name = typeof entry.name === "string" && entry.name.trim() ? entry.name.trim().slice(0, 60) : previous?.name ?? id;
         const rawUrl = settings?.baseURL ?? settings?.baseUrl ?? options?.baseURL ?? options?.baseUrl ?? entry.api;
-        const baseUrl = sanitizeConfigBaseUrl(rawUrl) ?? previous?.baseUrl ?? null;
+        const baseUrl = rawUrl === void 0 ? previous?.baseUrl ?? null : sanitizeConfigBaseUrl(rawUrl);
         const inlineApiKey = extractLiteralKey(settings?.apiKey ?? options?.apiKey ?? entry.apiKey) ?? previous?.inlineApiKey ?? null;
         merged.set(id, { id, name, baseUrl, inlineApiKey });
       }
@@ -475,26 +490,28 @@ var buildQuotaUsage = (input) => {
   const windows = {};
   let added = 0;
   const add = (providerName, label, window) => {
-    if (added >= MAX_WINDOWS) return;
+    added += 1;
+    if (added > MAX_WINDOWS) return;
     const key = uniqueKey(windows, truncate(`${providerName} \xB7 ${label}`));
     windows[key] = window;
-    added += 1;
   };
   for (const provider of input.providers) {
+    const historical = provider.stale && provider.updatedAt != null ? `\u4E0A\u6B21\u6210\u529F ${new Date(provider.updatedAt).toISOString()} \xB7 ` : "";
+    const label = (value) => historical ? `${value}\uFF08\u5386\u53F2\uFF09` : value;
     const hasData = provider.ok && (provider.balance !== null || provider.windows.length > 0 || !!provider.detail);
     if (provider.windows.length > 0) {
       for (const window of provider.windows) {
-        add(provider.name, window.label, {
+        add(provider.name, label(window.label), {
           usedPercent: window.usedPercent,
           ...window.resetAt === null ? {} : { resetAt: window.resetAt },
-          ...window.detail ? { valueLabel: truncate(window.detail) } : {}
+          ...historical || window.detail ? { valueLabel: truncate(historical + (window.detail ?? "")) } : {}
         });
       }
     }
     if (provider.balance) {
-      add(provider.name, "\u4F59\u989D", {
+      add(provider.name, label("\u4F59\u989D"), {
         usedPercent: null,
-        valueLabel: truncate(provider.balance.label)
+        valueLabel: truncate(historical + provider.balance.label)
       });
     }
     if (provider.windows.length === 0 && !provider.balance) {
@@ -521,14 +538,41 @@ var buildQuotaUsage = (input) => {
   )];
   const failures = input.providers.filter((provider) => !provider.ok).map((provider) => `${provider.name}\uFF1A${provider.error ?? "\u67E5\u8BE2\u5931\u8D25"}`);
   const live = input.providers.some((provider) => provider.ok);
+  const overflow = added > MAX_WINDOWS ? `\u7A97\u53E3\u8D85\u8FC7 32 \u9879\uFF0C\u5DF2\u7701\u7565 ${added - MAX_WINDOWS + 1} \u9879\uFF1B\u8BF7\u5728\u300C\u4F59\u989D\u300D\u9762\u677F\u67E5\u770B\u5B8C\u6574\u7ED3\u679C` : "";
+  if (overflow) {
+    delete windows[Object.keys(windows).at(-1)];
+    windows["\u4F59\u989D \xB7 \u663E\u793A\u9650\u5236"] = { usedPercent: null, valueLabel: overflow };
+  }
+  const notices = [...failures.slice(0, 2), ...overflow ? [overflow] : []];
   const usage = added > 0 ? { windows } : null;
   return {
     ok: live,
     configured: input.configured,
-    ...failures.length > 0 ? { error: truncate(failures.slice(0, 2).join("\uFF1B"), MAX_ERROR) } : {},
+    ...notices.length > 0 ? { error: truncate(notices.join("\uFF1B"), MAX_ERROR) } : {},
     planLabel: plans.length > 0 ? truncate(plans.join(" \xB7 ")) : null,
     usage
   };
+};
+
+// src/service/secrets.ts
+var sanitizeSecrets = (value, secrets) => {
+  const values = [...new Set(secrets)].filter(Boolean).sort((a, b) => b.length - a.length);
+  const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const patterns = values.map((secret) => new RegExp(Array.from(secret, (char) => {
+    const encoded = [...Buffer.from(char)].map((byte) => `%${byte.toString(16).padStart(2, "0").replace(/[a-f]/g, (hex) => `[${hex}${hex.toUpperCase()}]`)}`).join("");
+    return `(?:${escape(char)}|${encoded}${char === " " ? "|\\+" : ""})`;
+  }).join(""), "g"));
+  const redact2 = (text) => patterns.reduce((result, pattern) => result.replace(pattern, "{key}"), text);
+  const visit = (entry) => {
+    if (typeof entry === "string") return redact2(entry);
+    if (typeof entry === "number" && values.includes(String(entry))) return null;
+    if (Array.isArray(entry)) return entry.map(visit);
+    if (entry && typeof entry === "object") {
+      return Object.fromEntries(Object.entries(entry).map(([key, item]) => [redact2(key), visit(item)]));
+    }
+    return entry;
+  };
+  return visit(value);
 };
 
 // src/service/main.ts
@@ -547,6 +591,12 @@ var OPENCODE_DB_FILE = path2.join(
 var CONFIG_DIR = path2.join(HOME, ".config", "openchamber", "balance");
 var CONFIG_FILE = path2.join(CONFIG_DIR, "config.json");
 var REQUEST_TIMEOUT_MS = 8e3;
+var responseSecrets = new AsyncLocalStorage();
+var rememberSecret = (secret) => {
+  if (secret) responseSecrets.getStore()?.add(secret);
+};
+var safeResponse = (value) => sanitizeSecrets(value, responseSecrets.getStore() ?? []);
+var configRevision = 0;
 var projectCredential = (raw) => {
   let value = raw;
   if (typeof raw === "string") {
@@ -588,8 +638,8 @@ var readStoreCredentials = async () => {
         if (credential) result[id] = credential;
       }
       return result;
-    } catch (error) {
-      console.warn("balance service: could not read OpenCode credentials database:", error instanceof Error ? error.message : error);
+    } catch {
+      console.warn("balance service: could not read OpenCode credentials database");
     } finally {
       try {
         db?.close();
@@ -615,6 +665,7 @@ var readCredentials = async () => {
       result[id] = { key: cfg.inlineApiKey, kind: "api" };
     }
   }
+  for (const credential of Object.values(result)) rememberSecret(credential.key);
   return result;
 };
 var firstCredential = (credentials, ids) => {
@@ -705,7 +756,9 @@ var readConfig = () => {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
     const relays = parsed.relays ?? [];
     if (!Array.isArray(relays)) throw new Error();
-    return { relays: relays.map(parseStoredRelay) };
+    const parsedRelays = relays.map(parseStoredRelay);
+    for (const relay of parsedRelays) rememberSecret(relay.apiKey);
+    return { relays: parsedRelays };
   } catch {
     throw new RequestError(500, "\u63A5\u53E3\u914D\u7F6E\u683C\u5F0F\u6709\u8BEF\uFF0C\u8BF7\u4FEE\u590D config.json \u540E\u91CD\u8BD5\uFF1B\u73B0\u6709\u6587\u4EF6\u672A\u4FEE\u6539");
   }
@@ -725,7 +778,7 @@ var writeConfig = (config) => {
   }
 };
 var fetchJson = async (url, headers, signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS), init = {}) => {
-  const response = await fetch(url, { headers, signal, method: init.method, body: init.body });
+  const response = await fetch(url, { headers, signal, method: init.method, body: init.body, redirect: "error" });
   const text = await response.text();
   let body = null;
   try {
@@ -896,12 +949,7 @@ var parseHeaderLines = (raw) => {
 };
 var redact = (text, secret) => secret ? text.split(secret).join("{key}") : text;
 var sanitizeRawBody = (raw, secret) => {
-  if (!secret || raw == null || typeof raw !== "object") return raw;
-  try {
-    return JSON.parse(redact(JSON.stringify(raw), secret));
-  } catch {
-    return void 0;
-  }
+  return sanitizeSecrets(raw, [secret, ...responseSecrets.getStore() ?? []]);
 };
 var fetchCustom = async (relay, apiKey, options = {}) => {
   const custom = relay.custom;
@@ -926,7 +974,7 @@ var fetchCustom = async (relay, apiKey, options = {}) => {
     throw new CustomMappingTestError("\u5DF2\u83B7\u53D6\u63A5\u53E3\u54CD\u5E94\uFF0C\u8BF7\u5728\u4E0B\u65B9\u70B9\u9009\u5B57\u6BB5\u6216\u586B\u5199 JSON \u8DEF\u5F84\u540E\u4FDD\u5B58", safeRaw);
   }
   try {
-    return { ...parseCustomContribution(answer.body, custom.mapping), raw: safeRaw };
+    return sanitizeSecrets({ ...parseCustomContribution(safeRaw, custom.mapping), raw: safeRaw }, [apiKey]);
   } catch (error) {
     if (options.testMode && safeRaw && typeof safeRaw === "object") {
       throw new CustomMappingTestError(describeError(error), safeRaw);
@@ -934,12 +982,21 @@ var fetchCustom = async (relay, apiKey, options = {}) => {
     throw error;
   }
 };
+var assertProviderOrigin = (providerId, baseUrl) => {
+  const configured = readOpencodeProviderConfigs(resolveOpencodeConfigDir(HOME)).get(providerId)?.baseUrl;
+  if (!configured || changesEndpointOrigin(configured, baseUrl)) {
+    throw new RequestError(400, "\u590D\u7528\u5BC6\u94A5\u4EC5\u9650\u4F9B\u5E94\u5546\u5DF2\u914D\u7F6E\u7684\u540C\u6E90\u5730\u5740\uFF1B\u8BF7\u6838\u5BF9\u4F9B\u5E94\u5546\u5730\u5740\u6216\u6539\u7528\u72EC\u7ACB API Key");
+  }
+};
 var resolveRelayApiKey = (relay, credentials, options = {}) => {
   if (relay.apiKey) return relay.apiKey;
   if (relay.providerId) {
-    const found = credentials[relay.providerId];
-    if (found?.key) return found.key;
     if (options.quotaMode) return null;
+    const found = credentials[relay.providerId];
+    if (found?.key) {
+      assertProviderOrigin(relay.providerId, relay.baseUrl);
+      return found.key;
+    }
     throw new Error(`\u672A\u5728\u4F9B\u5E94\u5546\u9875\u9762\u627E\u5230\u201C${relay.providerId}\u201D\u7684\u5BC6\u94A5\uFF0C\u8BF7\u5148\u5728 OpenChamber \u4F9B\u5E94\u5546\u9875\u9762\u914D\u7F6E\u6216\u6539\u7528\u5355\u72EC\u5BC6\u94A5`);
   }
   if (options.quotaMode) return null;
@@ -969,11 +1026,11 @@ var buildProviders = async (previous, credentials, options = {}) => {
     }))
   ];
   const providers = await Promise.all(
-    jobs.map(async (job) => {
+    jobs.filter((job) => !options.providerId || job.id === options.providerId).map(async (job) => {
       try {
         const contribution = await job.run();
         if (contribution.configured === false) return null;
-        return {
+        return safeResponse({
           id: job.id,
           name: job.name,
           ok: true,
@@ -983,29 +1040,58 @@ var buildProviders = async (previous, credentials, options = {}) => {
           windows: contribution.windows ?? [],
           updatedAt: Date.now(),
           stale: false
-        };
+        });
       } catch (error) {
-        return failedProvider(job.id, job.name, describeError(error), previous.find((provider) => provider.id === job.id));
+        return safeResponse(failedProvider(job.id, job.name, describeError(error), previous.find((provider) => provider.id === job.id)));
       }
     })
   );
   return providers.filter((provider) => provider !== null);
 };
-var buildBalances = async (previous) => {
+var balanceCredentials = {};
+var balanceFingerprint = "";
+var fingerprint = (credentials, extra = null) => createHash("sha256").update(JSON.stringify([Object.entries(credentials).sort(([a], [b]) => a.localeCompare(b)), extra])).digest("hex");
+var balanceCache = createBalanceCache(async (previous, providerId) => ({
+  fetchedAt: Date.now(),
+  providers: await buildProviders(previous, balanceCredentials, { providerId })
+}));
+var syncBalanceCredentials = async () => {
   const credentials = await readCredentials();
-  return { fetchedAt: Date.now(), providers: await buildProviders(previous, credentials) };
+  const origins = [...readOpencodeProviderConfigs(resolveOpencodeConfigDir(HOME))].map(([id, config]) => [id, config.baseUrl]);
+  const current = fingerprint(credentials, origins);
+  if (current !== balanceFingerprint) {
+    balanceCredentials = credentials;
+    balanceFingerprint = current;
+    balanceCache.invalidate();
+  }
+};
+var getBalances = async (force, providerId) => {
+  await syncBalanceCredentials();
+  const started = balanceFingerprint;
+  const result = await balanceCache.get(force, providerId);
+  const returned = balanceFingerprint;
+  await syncBalanceCredentials();
+  return started === balanceFingerprint && returned === balanceFingerprint ? result : getBalances(false);
+};
+var quotaCaches = /* @__PURE__ */ new Map();
+var invalidateConfig = (providerId) => {
+  configRevision += 1;
+  balanceCache.invalidate(providerId);
+  for (const cache of quotaCaches.values()) cache.invalidate(providerId);
 };
 var buildQuotaData = async (raw) => {
+  const started = configRevision;
   try {
     const credentials = {};
     for (const [id, value] of Object.entries(raw)) {
       const credential = quotaCredential(value);
-      if (credential) credentials[id] = credential;
+      if (credential) {
+        credentials[id] = credential;
+        rememberSecret(credential.key);
+      }
     }
     const activeRelays = readConfig().relays.filter((relay) => relay.enabled !== false);
-    const quotaRelays = activeRelays.filter(
-      (relay) => relay.apiKey.length > 0 || Boolean(relay.providerId && credentials[relay.providerId]?.key)
-    );
+    const quotaRelays = activeRelays.filter((relay) => relay.apiKey.length > 0);
     const configured = quotaRelays.length > 0 || BUILTIN_PROVIDERS.some(
       (provider) => firstCredential(credentials, provider.credentialIds) !== null
     );
@@ -1017,13 +1103,24 @@ var buildQuotaData = async (raw) => {
         usage: null
       };
     }
-    const providers = await buildProviders([], credentials, { quotaMode: true });
-    return buildQuotaUsage({ providers, configured });
+    const identity = fingerprint(credentials);
+    let cache = quotaCaches.get(identity);
+    if (!cache) {
+      cache = createBalanceCache(async (previous) => ({
+        fetchedAt: Date.now(),
+        providers: await buildProviders(previous, credentials, { quotaMode: true })
+      }));
+      if (quotaCaches.size >= 8) quotaCaches.delete(quotaCaches.keys().next().value);
+      quotaCaches.set(identity, cache);
+    }
+    const { providers } = await cache.get(true);
+    if (started !== configRevision) return buildQuotaData(raw);
+    return safeResponse(buildQuotaUsage({ providers, configured }));
   } catch (error) {
+    if (started !== configRevision) return buildQuotaData(raw);
     return { ok: false, configured: true, error: describeError(error), usage: null };
   }
 };
-var balanceCache = createBalanceCache(buildBalances);
 function describeError(error) {
   if (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)) return "\u67E5\u8BE2\u8D85\u65F6\uFF0C\u8BF7\u7A0D\u540E\u5237\u65B0";
   if (error instanceof TypeError) return "\u65E0\u6CD5\u8FDE\u63A5\u670D\u52A1\uFF0C\u8BF7\u68C0\u67E5\u7F51\u7EDC\u6216\u670D\u52A1\u5730\u5740";
@@ -1031,7 +1128,7 @@ function describeError(error) {
 }
 var json = (res, status, body) => {
   res.writeHead(status, { "Content-Type": "application/json" });
-  res.end(JSON.stringify(body));
+  res.end(JSON.stringify(safeResponse(body)));
 };
 var readBody = (req) => new Promise((resolve, reject) => {
   const chunks = [];
@@ -1138,12 +1235,15 @@ var resolveRelay = (body, config, options = {}) => {
   }
   let apiKey = "";
   let providerId;
+  const typedKey = field(body, "apiKey", 4096);
+  rememberSecret(typedKey);
+  const originChanged = stored ? stored.kind === "custom" || kind === "custom" ? changesEndpointOrigin(stored.baseUrl, baseUrl) : changesRelayOrigin(stored.baseUrl, baseUrl) : false;
   if (rawProviderId) {
+    if (originChanged) throw new RequestError(400, "\u66F4\u6362\u63A5\u53E3\u5730\u5740\u65F6\uFF0C\u8BF7\u91CD\u65B0\u586B\u5199 API Key");
+    assertProviderOrigin(rawProviderId, baseUrl);
     providerId = rawProviderId;
     apiKey = "";
   } else {
-    const typedKey = field(body, "apiKey", 4096);
-    const originChanged = stored ? stored.kind === "custom" || kind === "custom" ? changesEndpointOrigin(stored.baseUrl, baseUrl) : changesRelayOrigin(stored.baseUrl, baseUrl) : false;
     if (!typedKey && stored?.apiKey && originChanged) {
       throw new RequestError(400, "\u66F4\u6362\u63A5\u53E3\u5730\u5740\u65F6\uFF0C\u8BF7\u91CD\u65B0\u586B\u5199 API Key");
     }
@@ -1169,12 +1269,14 @@ var handle = async (req, res) => {
   if (url.pathname === "/health" && req.method === "GET") {
     json(res, 200, { ok: true });
   } else if (url.pathname === "/balances" && req.method === "GET") {
-    json(res, 200, await balanceCache.get(url.searchParams.get("refresh") === "1"));
+    json(res, 200, await getBalances(url.searchParams.get("refresh") === "1", url.searchParams.get("provider") || void 0));
   } else if (url.pathname === "/opencode-providers" && req.method === "GET") {
     const [storeCredentials, configs] = await Promise.all([
       readStoreCredentials(),
       Promise.resolve(readOpencodeProviderConfigs(resolveOpencodeConfigDir(HOME)))
     ]);
+    for (const credential of Object.values(storeCredentials)) rememberSecret(credential.key);
+    for (const config of configs.values()) if (config.inlineApiKey) rememberSecret(config.inlineApiKey);
     json(res, 200, {
       providers: listOpencodeProviderCandidates(configs, Object.keys(storeCredentials))
     });
@@ -1187,12 +1289,13 @@ var handle = async (req, res) => {
     }
     json(res, 200, { ok: true, data: await buildQuotaData(request.credentials) });
   } else if (url.pathname === "/relays" && req.method === "GET") {
+    await readCredentials();
     json(res, 200, { relays: readConfig().relays.map(publicRelay) });
   } else if (url.pathname === "/relays/test" && req.method === "POST") {
     const body = await readBody(req);
+    const credentials = await readCredentials();
     const relay = resolveRelay(body, readConfig(), { forTest: true });
     try {
-      const credentials = relay.providerId ? await readCredentials() : {};
       const contribution = await fetchConnection(relay, credentials, { testMode: true });
       json(res, 200, { ok: true, baseUrl: relay.baseUrl, ...contribution });
     } catch (error) {
@@ -1206,20 +1309,21 @@ var handle = async (req, res) => {
     const body = await readBody(req);
     const id = field(body, "id", 128);
     if (!id) throw new RequestError(400, "\u7F3A\u5C11\u63A5\u53E3\u7F16\u53F7");
+    await readCredentials();
     const config = readConfig();
     const target = config.relays.find((relay) => relay.id === id);
     if (!target) throw new RequestError(404, "\u6B64\u63A5\u53E3\u5DF2\u79FB\u9664\uFF0C\u8BF7\u91CD\u65B0\u6253\u5F00\u7BA1\u7406\u9875\u9762");
     target.enabled = Boolean(body.enabled);
     writeConfig(config);
-    balanceCache.invalidate(`relay:${id}`);
+    invalidateConfig(`relay:${id}`);
     json(res, 200, { relays: config.relays.map(publicRelay) });
   } else if (url.pathname === "/relays" && req.method === "POST") {
     const body = await readBody(req);
+    const credentials = await readCredentials();
     const config = readConfig();
     const relay = resolveRelay(body, config);
     if (!relay.name) throw new RequestError(400, "\u8BF7\u586B\u5199\u63A5\u53E3\u540D\u79F0");
     if (relay.providerId && relay.kind === "custom" && relay.custom) {
-      const credentials = await readCredentials();
       const resolvedKey = credentials[relay.providerId]?.key ?? "";
       if (resolvedKey && (relay.custom.headers.includes(resolvedKey) || relay.custom.body.includes(resolvedKey))) {
         throw new RequestError(400, "\u4E0D\u8981\u628A API Key \u5199\u8FDB\u989D\u5916\u8BF7\u6C42\u5934\u6216\u8BF7\u6C42\u4F53");
@@ -1229,25 +1333,28 @@ var handle = async (req, res) => {
     if (index >= 0) config.relays[index] = relay;
     else config.relays.push(relay);
     writeConfig(config);
-    balanceCache.invalidate(`relay:${relay.id}`);
+    invalidateConfig(`relay:${relay.id}`);
     json(res, 200, { relays: config.relays.map(publicRelay) });
   } else if (url.pathname === "/relays" && req.method === "DELETE") {
     const id = url.searchParams.get("id");
     if (!id) throw new RequestError(400, "\u7F3A\u5C11\u63A5\u53E3\u7F16\u53F7");
+    await readCredentials();
     const config = readConfig();
     config.relays = config.relays.filter((relay) => relay.id !== id);
     writeConfig(config);
-    balanceCache.invalidate(`relay:${id}`);
+    invalidateConfig(`relay:${id}`);
     json(res, 200, { relays: config.relays.map(publicRelay) });
   } else throw new RequestError(404, "not-found");
 };
 var server = http.createServer((req, res) => {
-  void handle(req, res).catch((error) => {
-    if (!res.headersSent && !res.destroyed) {
-      json(res, error instanceof RequestError ? error.status : 500, {
-        error: error instanceof RequestError ? error.message : "\u672C\u5730\u670D\u52A1\u5904\u7406\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5"
-      });
-    }
+  responseSecrets.run(/* @__PURE__ */ new Set(), () => {
+    void handle(req, res).catch((error) => {
+      if (!res.headersSent && !res.destroyed) {
+        json(res, error instanceof RequestError ? error.status : 500, {
+          error: error instanceof RequestError ? error.message : "\u672C\u5730\u670D\u52A1\u5904\u7406\u5931\u8D25\uFF0C\u8BF7\u91CD\u8BD5"
+        });
+      }
+    });
   });
 });
 server.listen(port, "127.0.0.1");

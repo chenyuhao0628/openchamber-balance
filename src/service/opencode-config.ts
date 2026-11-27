@@ -206,7 +206,7 @@ export const readOpencodeProviderConfigs = (configDir: string): Map<string, Pars
           ? entry.name.trim().slice(0, 60)
           : (previous?.name ?? id);
         const rawUrl = settings?.baseURL ?? settings?.baseUrl ?? options?.baseURL ?? options?.baseUrl ?? entry.api;
-        const baseUrl = sanitizeConfigBaseUrl(rawUrl) ?? previous?.baseUrl ?? null;
+        const baseUrl = rawUrl === undefined ? previous?.baseUrl ?? null : sanitizeConfigBaseUrl(rawUrl);
         const inlineApiKey = extractLiteralKey(settings?.apiKey ?? options?.apiKey ?? entry.apiKey)
           ?? previous?.inlineApiKey
           ?? null;

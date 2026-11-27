@@ -1,30 +1,45 @@
 import type { BalancesResult, Provider } from '../shared/types.ts';
 
 /** Explicit-refresh cache. A configuration write invalidates in-flight snapshots too. */
-export const createBalanceCache = (load: (previous: Provider[]) => Promise<BalancesResult>) => {
+export const createBalanceCache = (load: (previous: Provider[], providerId?: string) => Promise<BalancesResult>) => {
   let cached: BalancesResult | null = null;
   let previous: Provider[] = [];
   let revision = 0;
-  let pending: { revision: number; promise: Promise<BalancesResult> } | null = null;
+  const pending = new Map<string, { revision: number; promise: Promise<BalancesResult> }>();
+  let tail: Promise<unknown> = Promise.resolve();
 
-  const get = async (force = false): Promise<BalancesResult> => {
+  const get = async (force = false, providerId?: string): Promise<BalancesResult> => {
     const started = revision;
     if (!force && cached) return cached;
-    if (!pending || pending.revision !== started) {
-      const promise = load(previous).then((result) => {
+    if (!cached) providerId = undefined;
+    const scope = providerId ?? '*';
+    let entry = pending.get(scope);
+    if (!entry || entry.revision !== started) {
+      const promise = tail.catch(() => undefined).then(async () => {
+        if (revision !== started) return { fetchedAt: Date.now(), providers: [] };
+        const result = await load(previous, providerId);
         if (revision === started) {
-          cached = result;
-          previous = result.providers;
+          const providers = providerId
+            ? previous.flatMap((provider) => provider.id === providerId ? result.providers.filter((item) => item.id === providerId) : [provider])
+            : result.providers;
+          if (providerId && !previous.some((provider) => provider.id === providerId)) {
+            providers.push(...result.providers.filter((provider) => provider.id === providerId));
+          }
+          cached = { ...result, providers };
+          previous = providers;
+          return cached;
         }
         return result;
       });
-      pending = { revision: started, promise };
+      entry = { revision: started, promise };
+      pending.set(scope, entry);
+      tail = promise;
       void promise.finally(() => {
-        if (pending?.promise === promise) pending = null;
+        if (pending.get(scope)?.promise === promise) pending.delete(scope);
       }).catch(() => undefined);
     }
     try {
-      const result = await pending.promise;
+      const result = await entry.promise;
       // A response started before a save/delete must never resurrect an old relay.
       return revision === started ? result : get();
     } catch (error) {
@@ -33,10 +48,11 @@ export const createBalanceCache = (load: (previous: Provider[]) => Promise<Balan
     }
   };
 
-  const invalidate = (providerId: string): void => {
+  const invalidate = (providerId?: string): void => {
     revision += 1;
     cached = null;
-    previous = previous.filter((provider) => provider.id !== providerId);
+    previous = providerId ? previous.filter((provider) => provider.id !== providerId) : [];
+    tail = Promise.resolve();
   };
   return { get, invalidate };
 };

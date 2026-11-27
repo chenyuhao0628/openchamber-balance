@@ -17,12 +17,34 @@ test('local HTTP service with isolated files and a synthetic upstream', async (t
   await mkdir(configDir, { recursive: true });
   const prelude = path.join(fixture, 'isolate.cjs');
   // Change only this child process's homedir implementation, never the user's HOME.
-  await writeFile(prelude, `require('node:os').homedir = () => ${JSON.stringify(fixture)}; require('node:module').syncBuiltinESMExports();`);
   let mode = 'normal';
+  let builtinMode = 'normal';
   let requests = 0;
+  const counts = new Map();
+  let held = null;
+  const hold = (route) => {
+    let started;
+    const ready = new Promise(resolve => { started = resolve; });
+    const state = { route, started, response: null };
+    held = state;
+    return { ready, release: () => { held = null; state.response.end(JSON.stringify({ remaining: 777, unit: 'USD' })); } };
+  };
   const upstream = http.createServer((req, res) => {
     requests++;
+    counts.set(req.url, (counts.get(req.url) ?? 0) + 1);
     res.setHeader('Content-Type', 'application/json');
+    if (held?.route === req.url) { held.response = res; held.started(); return; }
+    if (req.url === '/builtin/stepfun') {
+      if (builtinMode === 'offline') { res.writeHead(503); res.end('{}'); return; }
+      res.end(JSON.stringify({ balance: req.headers.authorization?.includes('account-b') ? 88 : 12 }));
+      return;
+    }
+    if (req.url === '/custom/echo' || req.url === '/custom/primitive') {
+      const secret = req.headers.authorization?.replace(/^Bearer /, '') ?? req.headers['x-query-key'];
+      res.end(JSON.stringify(req.url === '/custom/primitive' ? secret : { balance: 42, plan: `Plan ${secret}`, detail: `Detail ${secret}`, [secret]: [secret] }));
+      return;
+    }
+    if (req.url === '/custom/redirect') { res.writeHead(302, { Location: '/redirect-target' }); res.end('{}'); return; }
     if (req.url === '/custom/balance') {
       res.end(JSON.stringify({ data: { balance: 42.5, used: 10, limit: 50, reset_at: '2026-11-01T00:00:00Z', plan: 'Pro' } }));
       return;
@@ -38,11 +60,22 @@ test('local HTTP service with isolated files and a synthetic upstream', async (t
   });
   upstream.listen(0, '127.0.0.1'); await once(upstream, 'listening');
   const base = `http://127.0.0.1:${upstream.address().port}`;
+  await writeFile(prelude, `
+    require('node:os').homedir = () => ${JSON.stringify(fixture)};
+    require('node:module').syncBuiltinESMExports();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const url = String(input);
+      if (url === 'https://api.stepfun.com/v1/accounts') return originalFetch(${JSON.stringify(base + '/builtin/stepfun')}, init);
+      if (new URL(url).origin !== ${JSON.stringify(base)}) throw new Error('External network blocked by isolated test');
+      return originalFetch(input, init);
+    };
+  `);
   const reservation = http.createServer(); reservation.listen(0, '127.0.0.1'); await once(reservation, 'listening');
   const port = reservation.address().port; await new Promise(resolve => reservation.close(resolve));
   const token = 'fixture-host-token';
   const child = spawn(process.execPath, ['--require', prelude, path.join(project, 'service/main.js')], {
-    env: { ...process.env, OPENCHAMBER_SERVICE_PORT: String(port), OPENCHAMBER_SERVICE_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, HOME: fixture, OPENCODE_CONFIG_DIR: path.join(fixture, '.config/opencode'), XDG_CONFIG_HOME: path.join(fixture, '.config'), OPENCODE_DB: 'opencode.db', OPENCHAMBER_SERVICE_PORT: String(port), OPENCHAMBER_SERVICE_TOKEN: token }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let logs = ''; child.stdout.on('data', chunk => { logs += chunk; }); child.stderr.on('data', chunk => { logs += chunk; });
   t.after(async () => {
@@ -331,5 +364,224 @@ test('local HTTP service with isolated files and a synthetic upstream', async (t
 
     await call('/relays?id=' + reusedRelay.id, 'DELETE');
     assert.equal(logs.includes('provider-reused-secret'), false);
+  });
+
+  const customRequest = (mapping = {}) => ({
+    method: 'GET', authHeader: 'Authorization', authScheme: 'bearer', headers: '', body: '',
+    mapping: { balancePath: 'balance', unit: 'USD', usedPath: '', limitPath: '', usedPercentPath: '', resetAtPath: '', planPath: 'plan', detailPath: 'detail', windowLabel: '额度', ...mapping },
+  });
+  const quota = (credentials = {}) => call('/quota', 'POST', { v: 1, requestId: 'quota-regression', method: 'usage.read', provider: 'ext-balance', input: { credentials } });
+  const providerConfig = path.join(fixture, '.config/opencode/opencode.jsonc');
+  const authFile = path.join(fixture, '.local/share/opencode/auth.json');
+  const setProvider = (baseUrl) => writeFile(providerConfig, JSON.stringify({ providers: { 'synthetic-relay': { settings: { baseURL: baseUrl } } } }));
+
+  await t.test('bound configuration responses redact keys across list, save, toggle and delete including encoded URLs', async () => {
+    const secret = 'bound+query/fixture-key';
+    const encoded = encodeURIComponent(secret);
+    await writeFile(authFile, JSON.stringify({ 'synthetic-relay': { type: 'api', key: secret } }));
+    const payload = { name: `Bound ${secret}`, baseUrl: `${base}/custom/echo?token=${encoded}`, providerId: 'synthetic-relay', kind: 'custom', custom: customRequest({ planPath: secret }) };
+    const saved = await call('/relays', 'POST', payload);
+    assert.equal(saved.status, 200);
+    const relayId = saved.data.relays[0].id;
+    const extra = await call('/relays', 'POST', { name: 'Temporary', baseUrl: base, apiKey: 'temporary-fixture' });
+    const extraId = extra.data.relays.find(item => item.name === 'Temporary').id;
+    const responses = [saved, extra, await call('/relays'), await call('/relays/toggle', 'POST', { id: relayId, enabled: false }), await call('/relays?id=' + extraId, 'DELETE')];
+    for (const response of responses) {
+      assert.equal(response.status, 200);
+      assert.equal(JSON.stringify(response).includes(secret), false);
+      assert.equal(JSON.stringify(response).includes(encoded), false);
+      const bound = response.data.relays.find(item => item.id === relayId);
+      assert.equal(bound.name, 'Bound {key}');
+      assert.equal(bound.baseUrl, `${base}/custom/echo?token={key}`);
+      assert.equal(bound.custom.mapping.planPath, '{key}');
+    }
+    const stored = JSON.parse(await readFile(configFile, 'utf8'));
+    stored.relays[0].custom.headers = `x-history: ${secret}`;
+    await writeFile(configFile, JSON.stringify(stored));
+    assert.equal((await call('/relays')).data.relays[0].custom.headers, 'x-history: {key}');
+    await call('/relays?id=' + relayId, 'DELETE');
+    await writeFile(authFile, JSON.stringify({ 'synthetic-relay': { type: 'api', key: 'provider-reused-secret' } }));
+  });
+
+  await t.test('provider binding verifies initial and current origin, rejects cross-origin edits and redirects', async () => {
+    const payload = { name: 'Origin', baseUrl: base, providerId: 'synthetic-relay' };
+    const saved = await call('/relays', 'POST', payload);
+    const relayId = saved.data.relays[0].id;
+    const before = requests;
+    for (const endpoint of ['/relays', '/relays/test']) {
+      for (const target of ['https://different.example', base.replace('http:', 'https:'), 'http://127.0.0.1:1']) {
+        assert.equal((await call(endpoint, 'POST', { ...payload, id: relayId, baseUrl: target })).status, 400);
+        assert.equal((await call(endpoint, 'POST', { ...payload, baseUrl: target })).status, 400);
+      }
+      assert.equal((await call(endpoint, 'POST', { ...payload, providerId: 'unverified-provider' })).status, 400);
+    }
+    assert.equal(requests, before);
+    const sameOrigin = await call('/relays/test', 'POST', { ...payload, id: relayId, kind: 'custom', baseUrl: base + '/custom/echo', custom: customRequest() });
+    assert.equal(sameOrigin.data.ok, true);
+    assert.equal(JSON.stringify(sameOrigin.data).includes('provider-reused-secret'), false);
+    const beforeQuota = requests;
+    const boundQuota = await quota({ 'synthetic-relay': { type: 'api', key: 'host-synthetic-key' } });
+    assert.equal(boundQuota.data.data.usage, null);
+    assert.equal(requests, beforeQuota);
+    await setProvider('https://different.example/v1');
+    const rejected = await call('/balances');
+    assert.equal(rejected.data.providers[0].ok, false);
+    assert.equal(rejected.data.providers[0].balance, null);
+    const blockedAt = requests;
+    assert.equal((await call('/relays/test', 'POST', { ...payload, id: relayId })).status, 400);
+    assert.equal(requests, blockedAt);
+    await setProvider(base);
+    const redirected = await call('/relays/test', 'POST', { ...payload, kind: 'custom', baseUrl: base + '/custom/redirect', custom: customRequest() });
+    assert.equal(redirected.data.ok, false);
+    assert.equal(counts.get('/redirect-target') ?? 0, 0);
+    const independent = await call('/relays', 'POST', { id: relayId, name: 'Independent', baseUrl: 'https://new.example', apiKey: 'new-origin-key' });
+    assert.equal(independent.status, 200);
+    assert.equal(independent.data.relays[0].providerId, undefined);
+    await call('/relays?id=' + relayId, 'DELETE');
+  });
+
+  await t.test('all custom response surfaces redact stored keys including mapped fields and primitive raw JSON', async () => {
+    const secret = 'echo-"quoted"-secret';
+    const payload = { name: 'Echo', baseUrl: base + '/custom/echo', apiKey: secret, kind: 'custom', custom: customRequest() };
+    const saved = await call('/relays', 'POST', payload);
+    const relayId = saved.data.relays[0].id;
+    const tested = await call('/relays/test', 'POST', { ...payload, id: relayId, apiKey: '' });
+    assert.equal(tested.data.plan, 'Plan {key}');
+    assert.equal(tested.data.detail, 'Detail {key}');
+    assert.equal(tested.data.raw['{key}'][0], '{key}');
+    for (const result of [saved, tested, await call('/relays'), await call('/balances'), await quota()]) {
+      assert.equal(JSON.stringify(result).includes(JSON.stringify(secret).slice(1, -1)), false);
+    }
+    const primitive = await call('/relays/test', 'POST', { ...payload, id: relayId, apiKey: '', baseUrl: base + '/custom/primitive', custom: customRequest({ balancePath: '' }) });
+    assert.equal(primitive.data.raw, '{key}');
+    assert.equal(primitive.data.ok, false);
+    const invalidHeader = await call('/relays/test', 'POST', { ...payload, id: relayId, apiKey: '', custom: { ...customRequest(), authHeader: secret } });
+    assert.equal(invalidHeader.data.ok, false);
+    assert.equal(JSON.stringify(invalidHeader).includes(JSON.stringify(secret).slice(1, -1)), false);
+    assert.equal(logs.includes(secret), false);
+    await call('/relays?id=' + relayId, 'DELETE');
+  });
+
+  await t.test('single-card refresh queries only its provider and keeps the other cached timestamp', async () => {
+    const saved = await call('/relays', 'POST', { name: 'One', baseUrl: base, apiKey: 'one-fixture' });
+    const firstId = saved.data.relays[0].id;
+    const second = await call('/relays', 'POST', { name: 'Two', baseUrl: base + '/custom/balance', apiKey: 'two-fixture', kind: 'custom', custom: customRequest({ balancePath: 'data.balance' }) });
+    const secondId = second.data.relays.find(item => item.name === 'Two').id;
+    const initial = await call('/balances');
+    const other = initial.data.providers.find(item => item.id === `relay:${secondId}`);
+    const otherCalls = counts.get('/custom/balance');
+    const firstCalls = counts.get('/v1/usage');
+    const refreshed = await call(`/balances?refresh=1&provider=${encodeURIComponent('relay:' + firstId)}`);
+    assert.equal(counts.get('/custom/balance'), otherCalls);
+    assert.equal(counts.get('/v1/usage'), firstCalls + 1);
+    assert.deepEqual(refreshed.data.providers.find(item => item.id === other.id), other);
+    await call('/relays?id=' + firstId, 'DELETE');
+    await call('/relays?id=' + secondId, 'DELETE');
+  });
+
+  await t.test('quota history is independent, stale on partial failure and isolated by host credentials', async () => {
+    const saved = await call('/relays', 'POST', { name: 'Live Relay', baseUrl: base, apiKey: 'quota-local-key' });
+    const relayId = saved.data.relays[0].id;
+    const credentialsA = { stepfun: { type: 'api', key: 'quota-account-a' } };
+    const credentialsB = { stepfun: { type: 'api', key: 'quota-account-b' } };
+    const first = await quota(credentialsA);
+    assert.match(first.data.data.usage.windows['StepFun · 余额'].valueLabel, /12/);
+    await call('/balances');
+    builtinMode = 'offline';
+    const stale = await quota(credentialsA);
+    assert.equal(stale.data.data.ok, true);
+    assert.match(stale.data.data.usage.windows['StepFun · 余额（历史）'].valueLabel, /上次成功.*12/);
+    assert.ok(stale.data.data.usage.windows['Live Relay · 余额']);
+    const different = await quota(credentialsB);
+    assert.equal(different.data.data.usage.windows['StepFun · 余额（历史）'], undefined);
+    assert.equal(different.data.data.usage.windows['StepFun · 余额'], undefined);
+    assert.equal(JSON.stringify(different).includes('fingerprint'), false);
+    assert.equal(JSON.stringify(stale).includes('quota-account-a'), false);
+    builtinMode = 'normal';
+    await call('/relays?id=' + relayId, 'DELETE');
+  });
+
+  for (const mutation of ['delete', 'disable', 'edit']) {
+    await t.test(`quota in-flight ${mutation} cannot restore old configuration`, async () => {
+      const saved = await call('/relays', 'POST', { name: 'Pending', baseUrl: base + '/slow', apiKey: 'slow-key' });
+      const relayId = saved.data.relays[0].id;
+      const gate = hold('/slow/v1/usage');
+      const old = quota();
+      await gate.ready;
+      if (mutation === 'delete') await call('/relays?id=' + relayId, 'DELETE');
+      if (mutation === 'disable') await call('/relays/toggle', 'POST', { id: relayId, enabled: false });
+      if (mutation === 'edit') await call('/relays', 'POST', { id: relayId, name: 'Changed', baseUrl: base, apiKey: 'changed-key' });
+      gate.release();
+      const result = await old;
+      assert.equal(JSON.stringify(result).includes('Pending'), false);
+      assert.equal(JSON.stringify(result).includes('777'), false);
+      if (mutation === 'edit') assert.ok(result.data.data.usage.windows['Changed · 余额']);
+      else assert.equal(result.data.data.usage, null);
+      await call('/relays?id=' + relayId, 'DELETE');
+    });
+  }
+
+  await t.test('sidebar notices credential changes without refresh and never uses another account history', async () => {
+    await writeFile(authFile, JSON.stringify({ stepfun: { type: 'api', key: 'sidebar-account-a' } }));
+    const first = await call('/balances');
+    assert.equal(first.data.providers[0].balance.value, 12);
+    await writeFile(authFile, JSON.stringify({ stepfun: { type: 'api', key: 'sidebar-account-b' } }));
+    builtinMode = 'offline';
+    const switched = await call('/balances');
+    assert.equal(switched.data.providers[0].balance, null);
+    assert.equal(switched.data.providers[0].stale, false);
+    builtinMode = 'normal';
+    assert.equal((await call('/balances?refresh=1')).data.providers[0].balance.value, 88);
+    const gate = hold('/builtin/stepfun');
+    const old = call('/balances?refresh=1');
+    await gate.ready;
+    await writeFile(authFile, '{}');
+    gate.release();
+    assert.deepEqual((await old).data.providers, []);
+    assert.deepEqual((await call('/balances')).data.providers, []);
+  });
+
+  await t.test('bound custom save reads credentials before taking the synchronous config transaction snapshot', async () => {
+    const source = await readFile(path.join(project, 'src/service/main.ts'), 'utf8');
+    const branch = source.split("url.pathname === '/relays' && req.method === 'POST'")[1].split("url.pathname === '/relays' && req.method === 'DELETE'")[0];
+    assert.ok(branch.indexOf('await readCredentials()') < branch.indexOf('const config = readConfig()'));
+    assert.equal(branch.slice(branch.indexOf('const config = readConfig()'), branch.indexOf('writeConfig(config)')).includes('await '), false);
+    await writeFile(authFile, JSON.stringify({ 'synthetic-relay': { type: 'api', key: 'concurrent-key' } }));
+    const saved = await call('/relays', 'POST', { name: 'Victim', baseUrl: base, apiKey: 'victim-key' });
+    const victimId = saved.data.relays[0].id;
+    const [bound, deleted] = await Promise.all([
+      call('/relays', 'POST', { name: 'Bound', baseUrl: base + '/custom/echo', providerId: 'synthetic-relay', kind: 'custom', custom: customRequest() }),
+      call('/relays?id=' + victimId, 'DELETE'),
+    ]);
+    assert.equal(bound.status, 200);
+    assert.equal(deleted.status, 200);
+    const final = (await call('/relays')).data.relays;
+    assert.equal(final.some(item => item.id === victimId), false);
+    assert.equal(final.length, 1);
+    assert.equal(final[0].name, 'Bound');
+    await call('/relays?id=' + final[0].id, 'DELETE');
+  });
+
+  await t.test('synthetic SQLite active-account changes invalidate sidebar cached and stale results', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path.join(fixture, '.local/share/opencode/opencode.db'));
+    try {
+      db.exec('CREATE TABLE credential (id TEXT, integration_id TEXT, value TEXT, active INTEGER, time_updated INTEGER)');
+      const insert = db.prepare('INSERT INTO credential VALUES (?, ?, ?, ?, ?)');
+      insert.run('a', 'stepfun', JSON.stringify({ type: 'key', key: 'sqlite-account-a' }), 1, 1);
+      insert.run('b', 'stepfun', JSON.stringify({ type: 'key', key: 'sqlite-account-b' }), 0, 2);
+      assert.equal((await call('/balances')).data.providers[0].balance.value, 12);
+      db.exec("UPDATE credential SET active = CASE WHEN id = 'b' THEN 1 ELSE 0 END");
+      builtinMode = 'offline';
+      const changed = await call('/balances');
+      assert.equal(changed.data.providers[0].balance, null);
+      assert.equal(changed.data.providers[0].updatedAt, null);
+      assert.equal(changed.data.providers[0].stale, false);
+      builtinMode = 'normal';
+      assert.equal((await call('/balances?refresh=1')).data.providers[0].balance.value, 88);
+      assert.equal(logs.includes('sqlite-account'), false);
+    } finally {
+      db.close();
+    }
   });
 });

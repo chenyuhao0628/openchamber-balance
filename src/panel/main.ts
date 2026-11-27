@@ -160,7 +160,9 @@ overview.setAttribute('aria-label', t('余额总览'));
 const alerts = el('div');
 const list = el('div');
 const footer = el('p', 'bx-footer', t('余额按服务分别显示。点击刷新，获取最新数据。'));
-overview.append(alerts, list, footer);
+const quotaNote = el('p', 'bx-footer', t('「用量」卡仅在宿主发现并授权 Command Code 或 StepFun 凭据时调用；仅有独立查询密钥请使用本面板或工作状态。单卡最多显示 32 个窗口。'));
+quotaNote.hidden = IS_SECTION;
+overview.append(alerts, list, footer, quotaNote);
 
 const management = el('section', 'bx-view');
 management.id = 'balance-relays';
@@ -1000,7 +1002,7 @@ const renderProvider = (provider: Provider): HTMLElement => {
       warning.append(el('p', '', t('以上为 {time} 的成功结果。', { time: formatTime(provider.updatedAt, locale, true) })));
     }
     const retryRow = el('div', 'bx-actions');
-    mountButton(retryRow, { label: t('重试'), size: 'xs', variant: 'outline', disabled: loading, onClick: refreshBalances });
+    mountButton(retryRow, { label: t('重试'), size: 'xs', variant: 'outline', disabled: loading, onClick: () => { notice = null; void loadBalances(true, provider.id); } });
     warning.append(retryRow);
     node.append(warning);
   } else if (!provider.balance && !provider.windows.length && !provider.detail) {
@@ -1251,12 +1253,12 @@ function render(): void {
   }
 }
 
-async function loadBalances(force = false): Promise<void> {
+async function loadBalances(force = false, providerId?: string): Promise<void> {
   if (loading && !force) return;
   const generation = ++loadGeneration;
   loading = true; loadError = null; render();
   try {
-    const payload = await request('GET', '/balances', force ? { query: { refresh: '1' } } : {});
+    const payload = await request('GET', '/balances', force ? { query: { refresh: '1', ...(providerId ? { provider: providerId } : {}) } } : {});
     if (generation !== loadGeneration) return;
     if (!Array.isArray(payload.providers)) throw new Error(t('服务未返回有效的余额列表。'));
     providers = payload.providers.map(parseProvider).filter((provider): provider is Provider => provider !== null);
@@ -1297,6 +1299,7 @@ const localize = (): void => {
   app.setAttribute('aria-label', t('余额与额度'));
   overview.setAttribute('aria-label', t('余额总览'));
   footer.textContent = t('余额按服务分别显示。点击刷新，获取最新数据。');
+  quotaNote.textContent = t('「用量」卡仅在宿主发现并授权 Command Code 或 StepFun 凭据时调用；仅有独立查询密钥请使用本面板或工作状态。单卡最多显示 32 个窗口。');
   management.setAttribute('aria-label', t('接口管理'));
   managementIntro.textContent = t('管理用于查询余额的接口');
   add.update({ label: t('添加接口') });

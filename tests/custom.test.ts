@@ -132,3 +132,14 @@ test('parses JSONC opencode provider configs and sanitizes URLs without leaking 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('an explicitly invalid newer provider origin cannot fall back to an older allowed origin', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'balance-origin-test-'));
+  try {
+    writeFileSync(path.join(dir, 'opencode.json'), JSON.stringify({ providers: { fixture: { settings: { baseURL: 'https://old.example' } } } }));
+    writeFileSync(path.join(dir, 'opencode.jsonc'), JSON.stringify({ providers: { fixture: { settings: { baseURL: 'ftp://invalid.example' } } } }));
+    assert.equal(readOpencodeProviderConfigs(dir).get('fixture')?.baseUrl, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

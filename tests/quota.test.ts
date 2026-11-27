@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { buildQuotaUsage, quotaCredential, readQuotaRequest } from "../src/service/quota.ts";
 import type { Provider } from "../src/shared/types.ts";
+import { QUOTA_PROVIDER_WINDOWS_MAX, quotaProviderIdOf, readQuotaProviderRequest } from "@openchamber/sdk";
+import { quotaProviderSchemasV1 } from "@openchamber/sdk/schemas";
 
 const provider = (overrides: Partial<Provider>): Provider => ({
   id: "provider",
@@ -117,7 +119,7 @@ test("the manifest declares the quota role for the 2.7 host", () => {
       };
     };
   };
-  assert.equal(manifest.version, "0.4.2");
+  assert.equal(manifest.version, "0.5.0");
   assert.equal(manifest.openchamber.engines.openchamber, ">=2.7.0");
   assert.deepEqual(manifest.openchamber.contributes.service.provides, ["quota"]);
   assert.deepEqual(manifest.openchamber.contributes.quota?.providers, [
@@ -126,4 +128,35 @@ test("the manifest declares the quota role for the 2.7 host", () => {
     "stepfun-step-plan",
     "stepfun",
   ]);
+});
+
+test('SDK contract documents the static credential gate and one extension card', () => {
+  const contract = readFileSync(new URL('../node_modules/@openchamber/sdk/GUEST_SERVICES.md', import.meta.url), 'utf8');
+  assert.match(contract, /The card is configured when OpenCode holds at least one listed credential, and always when the list is empty/);
+  assert.match(contract, /the service is not called/);
+  assert.equal(quotaProviderIdOf('balance'), 'ext-balance');
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const configured = (credentials: Record<string, unknown>): boolean => manifest.openchamber.contributes.quota.providers.some((id: string) => id in credentials);
+  assert.equal(configured({ 'synthetic-custom': { type: 'api', key: 'fixture' } }), false);
+  assert.equal(configured({ stepfun: { type: 'api', key: 'fixture' } }), true);
+  assert.ok(readQuotaProviderRequest(JSON.stringify({ v: 1, requestId: 'fixture', method: 'usage.read', provider: 'ext-balance', input: { credentials: {} } })));
+});
+
+test('quota stale windows explicitly show historical data and its successful time', () => {
+  const data = buildQuotaUsage({ configured: true, providers: [provider({
+    ok: false, stale: true, error: 'offline', balance: { label: '$9.00', value: 9, unit: 'USD' }, updatedAt: 1_800_000_000_000,
+  })] });
+  assert.equal(data.ok, false);
+  assert.match(data.usage!.windows['Provider · 余额（历史）'].valueLabel!, /上次成功 2027-01-15T08:00:00.000Z · \$9.00/);
+  assert.equal(quotaProviderSchemasV1.usage.safeParse(data).success, true);
+});
+
+test('quota window cap reserves a visible truncation notice and remains SDK-valid', () => {
+  const data = buildQuotaUsage({ configured: true, providers: Array.from({ length: 40 }, (_, i) => provider({ name: `Provider ${i}` })) });
+  assert.equal(Object.keys(data.usage!.windows).length, QUOTA_PROVIDER_WINDOWS_MAX);
+  assert.match(data.usage!.windows['余额 · 显示限制'].valueLabel!, /已省略 9 项/);
+  assert.match(data.error!, /超过 32 项/);
+  assert.equal(quotaProviderSchemasV1.usage.safeParse(data).success, true);
+  const exact = buildQuotaUsage({ configured: true, providers: Array.from({ length: 32 }, (_, i) => provider({ name: `Provider ${i}` })) });
+  assert.equal(exact.error, undefined);
 });

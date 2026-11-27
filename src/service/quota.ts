@@ -79,13 +79,17 @@ export const buildQuotaUsage = (input: {
   const windows: Record<string, QuotaWindow> = {};
   let added = 0;
   const add = (providerName: string, label: string, window: QuotaWindow): void => {
-    if (added >= MAX_WINDOWS) return;
+    added += 1;
+    if (added > MAX_WINDOWS) return;
     const key = uniqueKey(windows, truncate(`${providerName} · ${label}`));
     windows[key] = window;
-    added += 1;
   };
 
   for (const provider of input.providers) {
+    const historical = provider.stale && provider.updatedAt != null
+      ? `上次成功 ${new Date(provider.updatedAt).toISOString()} · `
+      : '';
+    const label = (value: string): string => historical ? `${value}（历史）` : value;
     const hasData = provider.ok && (
       provider.balance !== null ||
       provider.windows.length > 0 ||
@@ -93,17 +97,17 @@ export const buildQuotaUsage = (input: {
     );
     if (provider.windows.length > 0) {
       for (const window of provider.windows) {
-        add(provider.name, window.label, {
+        add(provider.name, label(window.label), {
           usedPercent: window.usedPercent,
           ...(window.resetAt === null ? {} : { resetAt: window.resetAt }),
-          ...(window.detail ? { valueLabel: truncate(window.detail) } : {}),
+          ...(historical || window.detail ? { valueLabel: truncate(historical + (window.detail ?? '')) } : {}),
         });
       }
     }
     if (provider.balance) {
-      add(provider.name, '余额', {
+      add(provider.name, label('余额'), {
         usedPercent: null,
-        valueLabel: truncate(provider.balance.label),
+        valueLabel: truncate(historical + provider.balance.label),
       });
     }
     if (provider.windows.length === 0 && !provider.balance) {
@@ -137,13 +141,19 @@ export const buildQuotaUsage = (input: {
     .filter((provider) => !provider.ok)
     .map((provider) => `${provider.name}：${provider.error ?? '查询失败'}`);
   const live = input.providers.some((provider) => provider.ok);
+  const overflow = added > MAX_WINDOWS ? `窗口超过 32 项，已省略 ${added - MAX_WINDOWS + 1} 项；请在「余额」面板查看完整结果` : '';
+  if (overflow) {
+    delete windows[Object.keys(windows).at(-1)!];
+    windows['余额 · 显示限制'] = { usedPercent: null, valueLabel: overflow };
+  }
+  const notices = [...failures.slice(0, 2), ...(overflow ? [overflow] : [])];
   const usage = added > 0 ? { windows } : null;
 
   return {
     ok: live,
     configured: input.configured,
-    ...(failures.length > 0
-      ? { error: truncate(failures.slice(0, 2).join('；'), MAX_ERROR) }
+    ...(notices.length > 0
+      ? { error: truncate(notices.join('；'), MAX_ERROR) }
       : {}),
     planLabel: plans.length > 0 ? truncate(plans.join(' · ')) : null,
     usage,

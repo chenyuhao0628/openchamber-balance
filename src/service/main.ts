@@ -8,7 +8,8 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { BalancesResult, CustomRequest, Provider, Relay, UsageWindow } from '../shared/types.ts';
 import { changesEndpointOrigin, changesRelayOrigin, normalizeEndpointUrl, normalizeRelayUrl } from '../shared/relay-url.ts';
 import { createBalanceCache, failedProvider } from './cache.ts';
@@ -22,6 +23,7 @@ import {
   resolveOpencodeConfigDir,
 } from './opencode-config.ts';
 import { buildQuotaUsage, quotaCredential, readQuotaRequest, type QuotaUsageData } from './quota.ts';
+import { sanitizeSecrets } from './secrets.ts';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
@@ -39,6 +41,10 @@ const OPENCODE_DB_FILE = path.join(
 const CONFIG_DIR = path.join(HOME, '.config', 'openchamber', 'balance');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 const REQUEST_TIMEOUT_MS = 8_000;
+const responseSecrets = new AsyncLocalStorage<Set<string>>();
+const rememberSecret = (secret: string): void => { if (secret) responseSecrets.getStore()?.add(secret); };
+const safeResponse = <T>(value: T): T => sanitizeSecrets(value, responseSecrets.getStore() ?? []);
+let configRevision = 0;
 
 // ---------------------------------------------------------------------------
 // Credentials (read-only mirror of OpenChamber's opencode/credential-db.js)
@@ -103,8 +109,8 @@ const readStoreCredentials = async (): Promise<Record<string, Credential>> => {
         if (credential) result[id] = credential;
       }
       return result;
-    } catch (error) {
-      console.warn('balance service: could not read OpenCode credentials database:', error instanceof Error ? error.message : error);
+    } catch {
+      console.warn('balance service: could not read OpenCode credentials database');
     } finally {
       try {
         db?.close();
@@ -141,6 +147,7 @@ const readCredentials = async (): Promise<Record<string, Credential>> => {
       result[id] = { key: cfg.inlineApiKey, kind: 'api' };
     }
   }
+  for (const credential of Object.values(result)) rememberSecret(credential.key);
   return result;
 };
 
@@ -241,7 +248,9 @@ const readConfig = (): { relays: Relay[] } => {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
     const relays = parsed.relays ?? [];
     if (!Array.isArray(relays)) throw new Error();
-    return { relays: relays.map(parseStoredRelay) };
+    const parsedRelays = relays.map(parseStoredRelay);
+    for (const relay of parsedRelays) rememberSecret(relay.apiKey);
+    return { relays: parsedRelays };
   } catch {
     throw new RequestError(500, '接口配置格式有误，请修复 config.json 后重试；现有文件未修改');
   }
@@ -271,7 +280,7 @@ const fetchJson = async (
   signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   init: { method?: 'GET' | 'POST'; body?: string } = {},
 ): Promise<JsonAnswer> => {
-  const response = await fetch(url, { headers, signal, method: init.method, body: init.body });
+  const response = await fetch(url, { headers, signal, method: init.method, body: init.body, redirect: 'error' });
   const text = await response.text();
   let body: unknown = null;
   try {
@@ -486,12 +495,7 @@ const redact = (text: string, secret: string): string => (
 );
 
 const sanitizeRawBody = (raw: unknown, secret: string): unknown => {
-  if (!secret || raw == null || typeof raw !== 'object') return raw;
-  try {
-    return JSON.parse(redact(JSON.stringify(raw), secret));
-  } catch {
-    return undefined;
-  }
+  return sanitizeSecrets(raw, [secret, ...(responseSecrets.getStore() ?? [])]);
 };
 
 const fetchCustom = async (
@@ -521,12 +525,19 @@ const fetchCustom = async (
     throw new CustomMappingTestError('已获取接口响应，请在下方点选字段或填写 JSON 路径后保存', safeRaw);
   }
   try {
-    return { ...parseCustomContribution(answer.body, custom.mapping), raw: safeRaw };
+    return sanitizeSecrets({ ...parseCustomContribution(safeRaw, custom.mapping), raw: safeRaw }, [apiKey]);
   } catch (error) {
     if (options.testMode && safeRaw && typeof safeRaw === 'object') {
       throw new CustomMappingTestError(describeError(error), safeRaw);
     }
     throw error;
+  }
+};
+
+const assertProviderOrigin = (providerId: string, baseUrl: string): void => {
+  const configured = readOpencodeProviderConfigs(resolveOpencodeConfigDir(HOME)).get(providerId)?.baseUrl;
+  if (!configured || changesEndpointOrigin(configured, baseUrl)) {
+    throw new RequestError(400, '复用密钥仅限供应商已配置的同源地址；请核对供应商地址或改用独立 API Key');
   }
 };
 
@@ -537,9 +548,12 @@ const resolveRelayApiKey = (
 ): string | null => {
   if (relay.apiKey) return relay.apiKey;
   if (relay.providerId) {
-    const found = credentials[relay.providerId];
-    if (found?.key) return found.key;
     if (options.quotaMode) return null;
+    const found = credentials[relay.providerId];
+    if (found?.key) {
+      assertProviderOrigin(relay.providerId, relay.baseUrl);
+      return found.key;
+    }
     throw new Error(`未在供应商页面找到“${relay.providerId}”的密钥，请先在 OpenChamber 供应商页面配置或改用单独密钥`);
   }
   if (options.quotaMode) return null;
@@ -578,7 +592,7 @@ const BUILTIN_PROVIDERS: BuiltinProvider[] = [
 const buildProviders = async (
   previous: Provider[],
   credentials: Record<string, Credential>,
-  options: { quotaMode?: boolean } = {},
+  options: { quotaMode?: boolean; providerId?: string } = {},
 ): Promise<Provider[]> => {
   const relays = readConfig().relays.filter((relay) => relay.enabled !== false);
 
@@ -596,11 +610,11 @@ const buildProviders = async (
   ];
 
   const providers = await Promise.all(
-    jobs.map(async (job): Promise<Provider | null> => {
+    jobs.filter((job) => !options.providerId || job.id === options.providerId).map(async (job): Promise<Provider | null> => {
       try {
         const contribution = await job.run();
         if (contribution.configured === false) return null;
-        return {
+        return safeResponse({
           id: job.id,
           name: job.name,
           ok: true,
@@ -610,9 +624,9 @@ const buildProviders = async (
           windows: contribution.windows ?? [],
           updatedAt: Date.now(),
           stale: false,
-        };
+        });
       } catch (error) {
-        return failedProvider(job.id, job.name, describeError(error), previous.find((provider) => provider.id === job.id));
+        return safeResponse(failedProvider(job.id, job.name, describeError(error), previous.find((provider) => provider.id === job.id)));
       }
     }),
   );
@@ -620,9 +634,36 @@ const buildProviders = async (
   return providers.filter((provider) => provider !== null);
 };
 
-const buildBalances = async (previous: Provider[]): Promise<BalancesResult> => {
+let balanceCredentials: Record<string, Credential> = {};
+let balanceFingerprint = '';
+const fingerprint = (credentials: Record<string, Credential>, extra: unknown = null): string => createHash('sha256')
+  .update(JSON.stringify([Object.entries(credentials).sort(([a], [b]) => a.localeCompare(b)), extra])).digest('hex');
+const balanceCache = createBalanceCache(async (previous, providerId) => ({
+  fetchedAt: Date.now(), providers: await buildProviders(previous, balanceCredentials, { providerId }),
+}));
+const syncBalanceCredentials = async (): Promise<void> => {
   const credentials = await readCredentials();
-  return { fetchedAt: Date.now(), providers: await buildProviders(previous, credentials) };
+  const origins = [...readOpencodeProviderConfigs(resolveOpencodeConfigDir(HOME))].map(([id, config]) => [id, config.baseUrl]);
+  const current = fingerprint(credentials, origins);
+  if (current !== balanceFingerprint) {
+    balanceCredentials = credentials;
+    balanceFingerprint = current;
+    balanceCache.invalidate();
+  }
+};
+const getBalances = async (force: boolean, providerId?: string): Promise<BalancesResult> => {
+  await syncBalanceCredentials();
+  const started = balanceFingerprint;
+  const result = await balanceCache.get(force, providerId);
+  const returned = balanceFingerprint;
+  await syncBalanceCredentials();
+  return started === balanceFingerprint && returned === balanceFingerprint ? result : getBalances(false);
+};
+const quotaCaches = new Map<string, ReturnType<typeof createBalanceCache>>();
+const invalidateConfig = (providerId: string): void => {
+  configRevision += 1;
+  balanceCache.invalidate(providerId);
+  for (const cache of quotaCaches.values()) cache.invalidate(providerId);
 };
 
 /**
@@ -631,16 +672,18 @@ const buildBalances = async (previous: Provider[]): Promise<BalancesResult> => {
  * the service's own read of OpenCode's credential store.
  */
 const buildQuotaData = async (raw: Record<string, unknown>): Promise<QuotaUsageData> => {
+  const started = configRevision;
   try {
     const credentials: Record<string, Credential> = {};
     for (const [id, value] of Object.entries(raw)) {
       const credential = quotaCredential(value);
-      if (credential) credentials[id] = credential;
+      if (credential) {
+        credentials[id] = credential;
+        rememberSecret(credential.key);
+      }
     }
     const activeRelays = readConfig().relays.filter((relay) => relay.enabled !== false);
-    const quotaRelays = activeRelays.filter(
-      (relay) => relay.apiKey.length > 0 || Boolean(relay.providerId && credentials[relay.providerId]?.key),
-    );
+    const quotaRelays = activeRelays.filter((relay) => relay.apiKey.length > 0);
     const configured = quotaRelays.length > 0 || BUILTIN_PROVIDERS.some(
       (provider) => firstCredential(credentials, provider.credentialIds) !== null,
     );
@@ -654,14 +697,23 @@ const buildQuotaData = async (raw: Record<string, unknown>): Promise<QuotaUsageD
         usage: null,
       };
     }
-    const providers = await buildProviders([], credentials, { quotaMode: true });
-    return buildQuotaUsage({ providers, configured });
+    const identity = fingerprint(credentials);
+    let cache = quotaCaches.get(identity);
+    if (!cache) {
+      cache = createBalanceCache(async (previous) => ({
+        fetchedAt: Date.now(), providers: await buildProviders(previous, credentials, { quotaMode: true }),
+      }));
+      if (quotaCaches.size >= 8) quotaCaches.delete(quotaCaches.keys().next().value!);
+      quotaCaches.set(identity, cache);
+    }
+    const { providers } = await cache.get(true);
+    if (started !== configRevision) return buildQuotaData(raw);
+    return safeResponse(buildQuotaUsage({ providers, configured }));
   } catch (error) {
+    if (started !== configRevision) return buildQuotaData(raw);
     return { ok: false, configured: true, error: describeError(error), usage: null };
   }
 };
-
-const balanceCache = createBalanceCache(buildBalances);
 
 function describeError(error: unknown): string {
   if (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name)) return '查询超时，请稍后刷新';
@@ -675,7 +727,7 @@ function describeError(error: unknown): string {
 
 const json = (res: http.ServerResponse, status: number, body: unknown): void => {
   res.writeHead(status, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify(body));
+  res.end(JSON.stringify(safeResponse(body)));
 };
 
 const readBody = (req: http.IncomingMessage): Promise<Record<string, unknown>> =>
@@ -794,16 +846,19 @@ const resolveRelay = (
 
   let apiKey = '';
   let providerId: string | undefined;
+  const typedKey = field(body, 'apiKey', 4096);
+  rememberSecret(typedKey);
+  const originChanged = stored
+    ? (stored.kind === 'custom' || kind === 'custom'
+      ? changesEndpointOrigin(stored.baseUrl, baseUrl)
+      : changesRelayOrigin(stored.baseUrl, baseUrl))
+    : false;
   if (rawProviderId) {
+    if (originChanged) throw new RequestError(400, '更换接口地址时，请重新填写 API Key');
+    assertProviderOrigin(rawProviderId, baseUrl);
     providerId = rawProviderId;
     apiKey = '';
   } else {
-    const typedKey = field(body, 'apiKey', 4096);
-    const originChanged = stored
-      ? (stored.kind === 'custom' || kind === 'custom'
-        ? changesEndpointOrigin(stored.baseUrl, baseUrl)
-        : changesRelayOrigin(stored.baseUrl, baseUrl))
-      : false;
     if (!typedKey && stored?.apiKey && originChanged) {
       throw new RequestError(400, '更换接口地址时，请重新填写 API Key');
     }
@@ -834,12 +889,14 @@ const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (url.pathname === '/health' && req.method === 'GET') {
     json(res, 200, { ok: true });
   } else if (url.pathname === '/balances' && req.method === 'GET') {
-    json(res, 200, await balanceCache.get(url.searchParams.get('refresh') === '1'));
+    json(res, 200, await getBalances(url.searchParams.get('refresh') === '1', url.searchParams.get('provider') || undefined));
   } else if (url.pathname === '/opencode-providers' && req.method === 'GET') {
     const [storeCredentials, configs] = await Promise.all([
       readStoreCredentials(),
       Promise.resolve(readOpencodeProviderConfigs(resolveOpencodeConfigDir(HOME))),
     ]);
+    for (const credential of Object.values(storeCredentials)) rememberSecret(credential.key);
+    for (const config of configs.values()) if (config.inlineApiKey) rememberSecret(config.inlineApiKey);
     json(res, 200, {
       providers: listOpencodeProviderCandidates(configs, Object.keys(storeCredentials)),
     });
@@ -852,12 +909,13 @@ const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     json(res, 200, { ok: true, data: await buildQuotaData(request.credentials) });
   } else if (url.pathname === '/relays' && req.method === 'GET') {
+    await readCredentials();
     json(res, 200, { relays: readConfig().relays.map(publicRelay) });
   } else if (url.pathname === '/relays/test' && req.method === 'POST') {
     const body = await readBody(req);
+    const credentials = await readCredentials();
     const relay = resolveRelay(body, readConfig(), { forTest: true });
     try {
-      const credentials = relay.providerId ? await readCredentials() : {};
       const contribution = await fetchConnection(relay, credentials, { testMode: true });
       json(res, 200, { ok: true, baseUrl: relay.baseUrl, ...contribution });
     } catch (error) {
@@ -871,20 +929,21 @@ const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Prom
     const body = await readBody(req);
     const id = field(body, 'id', 128);
     if (!id) throw new RequestError(400, '缺少接口编号');
+    await readCredentials();
     const config = readConfig();
     const target = config.relays.find((relay) => relay.id === id);
     if (!target) throw new RequestError(404, '此接口已移除，请重新打开管理页面');
     target.enabled = Boolean(body.enabled);
     writeConfig(config);
-    balanceCache.invalidate(`relay:${id}`);
+    invalidateConfig(`relay:${id}`);
     json(res, 200, { relays: config.relays.map(publicRelay) });
   } else if (url.pathname === '/relays' && req.method === 'POST') {
     const body = await readBody(req);
+    const credentials = await readCredentials();
     const config = readConfig();
     const relay = resolveRelay(body, config);
     if (!relay.name) throw new RequestError(400, '请填写接口名称');
     if (relay.providerId && relay.kind === 'custom' && relay.custom) {
-      const credentials = await readCredentials();
       const resolvedKey = credentials[relay.providerId]?.key ?? '';
       if (resolvedKey && (relay.custom.headers.includes(resolvedKey) || relay.custom.body.includes(resolvedKey))) {
         throw new RequestError(400, '不要把 API Key 写进额外请求头或请求体');
@@ -894,26 +953,29 @@ const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (index >= 0) config.relays[index] = relay;
     else config.relays.push(relay);
     writeConfig(config);
-    balanceCache.invalidate(`relay:${relay.id}`);
+    invalidateConfig(`relay:${relay.id}`);
     json(res, 200, { relays: config.relays.map(publicRelay) });
   } else if (url.pathname === '/relays' && req.method === 'DELETE') {
     const id = url.searchParams.get('id');
     if (!id) throw new RequestError(400, '缺少接口编号');
+    await readCredentials();
     const config = readConfig();
     config.relays = config.relays.filter((relay) => relay.id !== id);
     writeConfig(config);
-    balanceCache.invalidate(`relay:${id}`);
+    invalidateConfig(`relay:${id}`);
     json(res, 200, { relays: config.relays.map(publicRelay) });
   } else throw new RequestError(404, 'not-found');
 };
 
 const server = http.createServer((req, res) => {
-  void handle(req, res).catch((error: unknown) => {
-    if (!res.headersSent && !res.destroyed) {
-      json(res, error instanceof RequestError ? error.status : 500, {
-        error: error instanceof RequestError ? error.message : '本地服务处理失败，请重试',
-      });
-    }
+  responseSecrets.run(new Set(), () => {
+    void handle(req, res).catch((error: unknown) => {
+      if (!res.headersSent && !res.destroyed) {
+        json(res, error instanceof RequestError ? error.status : 500, {
+          error: error instanceof RequestError ? error.message : '本地服务处理失败，请重试',
+        });
+      }
+    });
   });
 });
 server.listen(port, '127.0.0.1');
