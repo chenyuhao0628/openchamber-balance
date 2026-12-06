@@ -14,7 +14,8 @@
         "id": "balance",
         "name": "余额",
         "icon": "bank-card",
-        "entry": "panel/index.html"
+        "entry": "panel/index.html",
+        "mobile": true
       },
       "statusSection": {
         "entry": "panel/section.html",
@@ -48,7 +49,7 @@
     "pretest": "npm run build"
   },
   "devDependencies": {
-    "@openchamber/sdk": "^2.8.1",
+    "@openchamber/sdk": "^2.9.0",
     "@types/node": "^22.20.5",
     "esbuild": "^0.25.0",
     "typescript": "^5.6.0"
