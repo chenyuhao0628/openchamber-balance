@@ -31,10 +31,12 @@ import { COMMAND_CODE_ICON, RELAY_AUTO_ICON, RELAY_CUSTOM_ICON, STEPFUN_ICON } f
 import native from '../../ui/native.css';
 import { openManager } from '../../ui/navigation.ts';
 import { installScrollbarActivity } from '../../ui/scrollbar.ts';
+import { createStatusSummary } from '../../ui/status-summary.ts';
 import { applyDocumentLanguage, i18n, serverText } from './i18n.ts';
 
 const { t } = i18n;
 const host = connectHost({ requestTimeoutMs: 30_000 });
+const statusSummary = createStatusSummary(host);
 const root = document.querySelector<HTMLElement>('#root');
 if (!root) throw new Error('Missing #root');
 const style = document.createElement('style');
@@ -1193,6 +1195,27 @@ const syncStatusControls = (): void => {
   });
 };
 
+// Folded Work Status header: one short item per provider, highest used window first.
+const syncStatusSummary = (): void => {
+  if (!IS_SECTION || !initialized) return;
+  if (!providers.length) {
+    if (loading) return;
+    statusSummary.set(loadError ? t('未读取') : null);
+    return;
+  }
+  const items = providers.map((provider) => {
+    const top = provider.windows.reduce<UsageWindow | null>(
+      (max, window) => (!max || window.usedPercent > max.usedPercent ? window : max),
+      null,
+    );
+    if (top) return t('{name} 已用 {percent}%', { name: provider.name, percent: Math.round(top.usedPercent) });
+    const balance = provider.balance;
+    if (balance && balance.value !== null) return `${provider.name} ${formatBalance(balance.value, unitLabel(balance.unit), locale)}`;
+    return provider.ok ? null : t('{name} 失败', { name: provider.name });
+  }).filter((item): item is string => Boolean(item));
+  statusSummary.set(items.join(' · '));
+};
+
 const syncRailBadge = (): void => {
   if (IS_SECTION) return;
   const alertsCount = providers.filter(
@@ -1245,6 +1268,7 @@ function render(): void {
     list.append(...providers.map(IS_SECTION ? renderStatusProvider : renderProvider));
   }
   syncStatusControls();
+  syncStatusSummary();
   if (!IS_SECTION) {
     const discoverCount = unlinkedCustomProviders().length;
     const badgeCount = relays.length + discoverCount;
@@ -1402,6 +1426,7 @@ host.onReady((context) => {
     document.title = t('余额');
     statusControlsSupported = IS_SECTION && context.surface === 'status' && context.features?.statusControls === true;
     if (IS_SECTION && !statusControlsSupported && !top.isConnected) app.prepend(top);
+    if (IS_SECTION) statusSummary.ready(context);
     if (initialized) {
       statusControlSignature = '';
       if (changed) { notice = null; navigationMessage = null; localize(); }

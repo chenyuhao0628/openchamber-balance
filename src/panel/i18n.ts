@@ -42,6 +42,8 @@ const messages: Messages = {
   '已保存“{name}”。': 'Saved "{name}".',
   '服务未返回中转站列表，请重试。': 'The service did not return the relay list. Try again.',
   '已用 {percent}%': 'Used {percent}%',
+  '{name} 已用 {percent}%': '{name} {percent}% used',
+  '{name} 失败': '{name} failed',
   '{label}已用额度': '{label} used quota',
   '查询失败，请刷新重试。': 'The query failed. Refresh to retry.',
   '已连接，但接口暂未提供余额或额度。': 'Connected, but the API does not provide a balance or quota yet.',
